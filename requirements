@@ -1,5 +1,8 @@
 pip install pandas numpy scikit-learn "lightgbm>=4.7.0" spacy vaderSentiment beautifulsoup4 tqdm pyarrow
 python -m spacy download en_core_web_sm
 
-# Optional (for USE_GPU_TRANSFORMER = True on the school server):
+# Optional: for spaCy GPU support, install the extra matching your CUDA version,
+# for example: pip install "spacy[cuda12x]"
+
+# Optional (for use_transformer = True; requires CUDA-enabled PyTorch):
 pip install torch transformers
