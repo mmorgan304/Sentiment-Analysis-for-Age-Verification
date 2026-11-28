@@ -34,14 +34,15 @@ TEST_DATA_DIR = os.path.join(TEST_CORPUS, "en")
 TEST_TRUTH = os.path.join(TEST_CORPUS, "truth-en.txt")
 CONFIG = {
     "max_per_class": 1800,      # Cap each class only in the training split
-    "min_posts": 2,             # Require at least two usable conversations
+    "min_posts": 3,             # Require at least three usable conversations
     "spacy_n_process": 1,
     "spacy_batch_size": 2048,
-    "use_transformer": False,
-    "lgb_n_jobs": 16,
-    "min_precision": 0.10,
+    "use_transformer": False,   # Optional GoEmotions features require CUDA-enabled PyTorch
+    "lgb_n_jobs": 16,           # LightGBM trains on the CPU
+    "min_precision": 0.10,      # Validation target, not a guarantee on the holdout
 }
 
+# Changing extraction code or lexicons does not automatically invalidate an existing cache.
 OUTPUT_FEATURES = (
     f"pan13_features_combined_all_v1_minposts{CONFIG['min_posts']}"
     f"_transformer{CONFIG['use_transformer']}.parquet"
@@ -71,7 +72,7 @@ def clean_era_noise(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 # ==========================================
-# 3. LOAD PAN13 JANUARY XML FILES
+# 3. LOAD PAN13 XML FILES
 # ==========================================
 def read_truth(truth_path: str):
     truth = {}
@@ -88,12 +89,14 @@ def read_truth(truth_path: str):
             if previous is not None:
                 if previous[:2] != (gender, age_group):
                     raise ValueError(f"Conflicting truth entries for author {author_id} in {truth_path}")
+                # Some authors have both an ordinary entry and a marked entry.
                 marked = marked or previous[2]
             truth[author_id] = (gender, age_group, marked)
     return truth
 
 
 def attach_adversarial_labels(df: pd.DataFrame, truth_paths: tuple[str, ...]) -> pd.DataFrame:
+    # Join current truth labels even when features come from an older cache.
     truth = {}
     for path in truth_paths:
         corpus_truth = read_truth(path)
@@ -143,6 +146,8 @@ def load_authors(folder_path: str, max_per_class=None, min_posts=3, truth_path=N
                     age_group = parts[2]
                     if age_group not in {"10s", "20s", "30s"}:
                         raise ValueError(f"Unknown age group {age_group!r} in {fp}; use labeled training data.")
+                # PAN13 age groups are proxies: 10s = under 18; 20s/30s = adult.
+                # These groups do not cover the full range around the 18-year boundary.
                 label = 1 if age_group == "10s" else 0
                 by_class[label].append((fp, author_id, age_group, label))
 
@@ -166,7 +171,7 @@ def load_authors(folder_path: str, max_per_class=None, min_posts=3, truth_path=N
                         "author_id": author_id,
                         "age_group": age_group,
                         "under_18": lbl,
-                        "posts": posts[:30],  # Cap at 30 recent posts per author for speed
+                        "posts": posts[:30],  # Use at most the first 30 usable posts
                     })
                     count += 1
             except ET.ParseError:
@@ -203,6 +208,7 @@ def score_transformer_emotions(all_posts: list[str], batch_size: int = 128) -> n
 # 5. TIME-INVARIANT FEATURE EXTRACTION
 # ==========================================
 def extract_author_features(authors: list[dict]) -> pd.DataFrame:
+    # GPU selection applies to spaCy extraction; cached features skip this step.
     if spacy.prefer_gpu():
         print("spaCy: using GPU.")
     else:
@@ -235,6 +241,7 @@ def extract_author_features(authors: list[dict]) -> pd.DataFrame:
     for post_text, doc in zip(flat_posts, docs):
         words = [t for t in doc if t.is_alpha]
         n_words = max(1, len(words))
+        # Lowercase for lexicon matching while retaining original case for caps_word_rate.
         lower_words = [t.text.lower() for t in words]
         sents = list(doc.sents)
         n_sents = max(1, len(sents))
@@ -318,6 +325,7 @@ def select_threshold(y_true: np.ndarray, scores: np.ndarray, min_precision: floa
         raise ValueError(
             f"No validation threshold achieves the minimum precision of {min_precision:.2f}."
         )
+    # Among thresholds meeting the validation precision target, maximize minor recall.
     index = eligible[np.argmax(recall[eligible])]
     return thresholds[index], precision[index], recall[index]
 
@@ -335,6 +343,7 @@ def train_and_evaluate(df: pd.DataFrame):
         raise ValueError("Feature data contains invalid age groups or under_18 labels.")
     if df["author_id"].duplicated().any():
         raise ValueError("Feature data contains duplicate author IDs.")
+    # Marked adults are kept out of training, validation, and the regular holdout.
     adversarial_df = df.loc[df["is_adversarial"]]
     if (adversarial_df["under_18"] != 0).any():
         raise ValueError("Marked adversarial authors must have an adult age label.")
@@ -346,6 +355,7 @@ def train_and_evaluate(df: pd.DataFrame):
 
     X = df[feat_cols].fillna(0.0).values
     y = df["under_18"].values
+    # Split by author before sampling: approximately 64% train, 16% validation, 20% holdout.
     dev_idx, test_idx = train_test_split(
         np.arange(len(df)), test_size=0.2, stratify=y, random_state=42
     )
@@ -358,6 +368,8 @@ def train_and_evaluate(df: pd.DataFrame):
     cap = CONFIG["max_per_class"]
     if cap is not None and cap < 1:
         raise ValueError("max_per_class must be positive or None.")
+    # Limit each training class to twice the minority count and the configured cap.
+    # Validation and holdout retain their original class distributions.
     sampled_indices = [
         rng.choice(
             indices,
@@ -370,6 +382,7 @@ def train_and_evaluate(df: pd.DataFrame):
     for name, indices in (("Training after undersampling", tr_idx), ("Validation", va_idx)):
         print(f"{name}: 18+ = {np.sum(y[indices] == 0)}, Under-18 = {np.sum(y[indices] == 1)}")
 
+    # Fit preprocessing only on the sampled training authors to avoid leakage.
     scaler = StandardScaler()
     X_tr = scaler.fit_transform(X[tr_idx])
     X_va = scaler.transform(X[va_idx])
@@ -396,11 +409,15 @@ def train_and_evaluate(df: pd.DataFrame):
     print(f"\nValidation-selected threshold: {threshold:.6f}")
     print(f"Validation under-18 precision: {precision:.4f}, recall: {recall:.4f}")
 
+    # This holdout comes from the same combined corpora, not a fresh external dataset.
+    # Repeatedly adjusting the model based on it can also bias the reported results.
     test_scores = model.predict_proba(scaler.transform(X[test_idx]))[:, 1]
     test_y = y[test_idx]
     predictions = (test_scores >= threshold).astype(int)
     print(f"\n=== Holdout results ({len(test_idx)} authors) ===")
     print(f"Class counts: 18+ = {np.sum(test_y == 0)}, Under-18 = {np.sum(test_y == 1)}")
+    # ROC-AUC and PR-AUC assess ranking; the PR baseline is the minor prevalence.
+    # Balanced accuracy, the confusion matrix, and the report use the chosen threshold.
     print(f"ROC-AUC: {roc_auc_score(test_y, test_scores):.4f}")
     print(f"PR-AUC:  {average_precision_score(test_y, test_scores):.4f}")
     print(f"PR-AUC baseline (Under-18 prevalence): {np.mean(test_y):.4f}")
@@ -409,6 +426,7 @@ def train_and_evaluate(df: pd.DataFrame):
     print(confusion_matrix(test_y, predictions, labels=[0, 1]))
     print(classification_report(test_y, predictions, target_names=["18+", "Under-18"]))
 
+    # Report marked adults separately; predicted under 18 is a misclassification.
     if adversarial_df.empty:
         print("\nAdversarial evaluation: no marked authors with extracted features.")
     else:
@@ -420,12 +438,14 @@ def train_and_evaluate(df: pd.DataFrame):
         print(f"Predicted under 18: {flagged}/{total} ({flagged / total:.1%})")
         print(f"Predicted 18+: {total - flagged}/{total} ({(total - flagged) / total:.1%})")
 
+    # LightGBM's default importance counts splits, not effect direction or causation.
     top_feats = pd.Series(model.feature_importances_, index=feat_cols).sort_values(ascending=False).head(15)
     print("Top 15 Time-Invariant Features:")
     print(top_feats.to_string())
 
 if __name__ == "__main__":
     df_features = None
+    # Reusing a cache avoids extraction; preserve or remove it deliberately before rebuilding.
     if os.path.exists(OUTPUT_FEATURES):
         print(f"Loading cached features from {OUTPUT_FEATURES}...")
         print("Sampling and extraction settings apply only when the cache is rebuilt.")
