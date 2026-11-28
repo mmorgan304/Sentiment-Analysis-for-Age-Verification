@@ -1,0 +1,5 @@
+pip install pandas numpy scikit-learn "lightgbm>=4.7.0" spacy vaderSentiment beautifulsoup4 tqdm pyarrow
+python -m spacy download en_core_web_sm
+
+# Optional (for USE_GPU_TRANSFORMER = True on the school server):
+pip install torch transformers
