@@ -394,7 +394,7 @@ def train_and_evaluate(df: pd.DataFrame):
     model = lgb.LGBMClassifier(
         n_estimators=1000,
         learning_rate=0.02,
-        num_leaves=31,
+        num_leaves=7,
         min_child_samples=5,
         subsample=0.8,
         colsample_bytree=0.8,
