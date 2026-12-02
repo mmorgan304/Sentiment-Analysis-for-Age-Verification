@@ -34,12 +34,12 @@ TEST_DATA_DIR = os.path.join(TEST_CORPUS, "en")
 TEST_TRUTH = os.path.join(TEST_CORPUS, "truth-en.txt")
 CONFIG = {
     "max_per_class": 1800,      # Cap each class only in the training split
-    "min_posts": 1,             # Require at least one usable conversations
+    "min_posts": 2,             # Require at least two usable conversations
     "spacy_n_process": 1,
     "spacy_batch_size": 2048,
     "use_transformer": True,   # Optional GoEmotions features require CUDA-enabled PyTorch
     "lgb_n_jobs": 16,           # LightGBM trains on the CPU
-    "min_precision": 0.07,      # Validation target, not a guarantee on the holdout
+    "min_precision": 0.15,      # Validation target, not a guarantee on the holdout
 }
 
 # Changing extraction code or lexicons does not automatically invalidate an existing cache.
