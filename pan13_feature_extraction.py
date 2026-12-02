@@ -39,7 +39,7 @@ CONFIG = {
     "spacy_batch_size": 2048,
     "use_transformer": True,   # Optional GoEmotions features require CUDA-enabled PyTorch
     "lgb_n_jobs": 16,           # LightGBM trains on the CPU
-    "min_precision": 0.15,      # Validation target, not a guarantee on the holdout
+    "min_precision": 0.20,      # Validation target, not a guarantee on the holdout
 }
 
 # Changing extraction code or lexicons does not automatically invalidate an existing cache.
