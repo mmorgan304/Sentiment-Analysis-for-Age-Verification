@@ -60,6 +60,8 @@ ABSOLUTIST = {"always", "never", "everyone", "nobody", "everything", "nothing", 
 HEDGES = {"maybe", "probably", "guess", "honestly", "basically", "though", "somewhat", "apparently"}
 INTENSIFIERS = {"so", "really", "literally", "super", "very", "extremely", "totally"}
 NEGATION = {"not", "n't", "no", "never", "nothing", "nah", "nope"}
+ACRONYMS = {"lol", "omg", "idk", "btw", "fyi", "wtf"}
+SWEARS = {"damn", "shit", "fuck", "bitch", "crap", "ass", "hell"}
 
 URL_RE = re.compile(r"https?://\S+|www\.\S+")
 EMOTICON_RE = re.compile(r"[:;=8][\-o\*\']?[\)\]\(\[dDpP/\:\}\{@\|\\]|<3|\bXD+\b", re.IGNORECASE)
@@ -270,6 +272,8 @@ def extract_author_features(authors: list[dict]) -> pd.DataFrame:
             "hedge_rate": sum(1 for w in lower_words if w in HEDGES) * 100.0 / n_words,
             "intensifier_rate": sum(1 for w in lower_words if w in INTENSIFIERS) * 100.0 / n_words,
             "negation_rate": sum(1 for w in lower_words if w in NEGATION) * 100.0 / n_words,
+            "acronym_rate": sum(1 for w in lower_words if w in ACRONYMS) * 100.0 / n_words,
+            "swear_rate": sum(1 for w in lower_words if w in SWEARS) * 100.0 / n_words,
             # Universal POS ratios
             "pos_pron": pos_counts.get(spacy.parts_of_speech.PRON, 0) / n_words,
             "pos_noun": pos_counts.get(spacy.parts_of_speech.NOUN, 0) / n_words,

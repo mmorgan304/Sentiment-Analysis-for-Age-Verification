@@ -1,8 +1,9 @@
-pip install pandas numpy scikit-learn "lightgbm>=4.7.0" spacy vaderSentiment beautifulsoup4 tqdm pyarrow
+# Run these commands inside the project's virtual environment.
+python -m pip install pandas numpy "scikit-learn>=0.24.2" "lightgbm>=4.7.0" spacy vaderSentiment beautifulsoup4 tqdm pyarrow
 python -m spacy download en_core_web_sm
 
 # Optional: for spaCy GPU support, install the extra matching your CUDA version,
-# for example: pip install "spacy[cuda12x]"
+# for example: python -m pip install "spacy[cuda12x]"
 
 # Optional (for use_transformer = True; requires CUDA-enabled PyTorch):
-pip install torch transformers
+python -m pip install torch transformers
