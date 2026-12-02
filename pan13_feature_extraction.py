@@ -37,7 +37,7 @@ CONFIG = {
     "min_posts": 3,             # Require at least three usable conversations
     "spacy_n_process": 1,
     "spacy_batch_size": 2048,
-    "use_transformer": False,   # Optional GoEmotions features require CUDA-enabled PyTorch
+    "use_transformer": True,   # Optional GoEmotions features require CUDA-enabled PyTorch
     "lgb_n_jobs": 16,           # LightGBM trains on the CPU
     "min_precision": 0.10,      # Validation target, not a guarantee on the holdout
 }
