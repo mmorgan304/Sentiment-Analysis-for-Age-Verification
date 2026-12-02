@@ -34,12 +34,12 @@ TEST_DATA_DIR = os.path.join(TEST_CORPUS, "en")
 TEST_TRUTH = os.path.join(TEST_CORPUS, "truth-en.txt")
 CONFIG = {
     "max_per_class": 1800,      # Cap each class only in the training split
-    "min_posts": 3,             # Require at least three usable conversations
+    "min_posts": 1,             # Require at least one usable conversations
     "spacy_n_process": 1,
     "spacy_batch_size": 2048,
     "use_transformer": True,   # Optional GoEmotions features require CUDA-enabled PyTorch
     "lgb_n_jobs": 16,           # LightGBM trains on the CPU
-    "min_precision": 0.10,      # Validation target, not a guarantee on the holdout
+    "min_precision": 0.07,      # Validation target, not a guarantee on the holdout
 }
 
 # Changing extraction code or lexicons does not automatically invalidate an existing cache.
@@ -394,8 +394,8 @@ def train_and_evaluate(df: pd.DataFrame):
     model = lgb.LGBMClassifier(
         n_estimators=1000,
         learning_rate=0.02,
-        num_leaves=15,
-        min_child_samples=10,
+        num_leaves=31,
+        min_child_samples=5,
         subsample=0.8,
         colsample_bytree=0.8,
         n_jobs=CONFIG["lgb_n_jobs"],
