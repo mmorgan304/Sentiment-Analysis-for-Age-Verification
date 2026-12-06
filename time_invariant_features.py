@@ -13,12 +13,11 @@ SECOND_P = {"you", "your", "yours", "yourself", "yourselves"}
 THIRD_SG = {"he", "him", "his", "himself", "she", "her", "hers", "herself", "it", "its", "itself"}
 THIRD_PL = {"they", "them", "their", "theirs", "themselves"}
 ABSOLUTIST = {"always", "never", "everyone", "nobody", "everything", "nothing", "forever", "all", "none", "constantly", "ever"}
-HEDGES = {"maybe", "probably", "guess", "honestly", "basically", "though", "somewhat", "apparently", "kinda", "sorta"}
-INTENSIFIERS = {"so", "really", "literally", "super", "very", "extremely", "totally", "incredibly", "utterly"}
+HEDGES = {"maybe", "probably", "guess", "honestly", "basically", "somewhat", "apparently", "kinda", "sorta", "kind of", "sort of", "can", "might", "tend to", "could"}
+INTENSIFIERS = {"so", "really", "literally", "super", "very", "extremely", "totally", "incredibly", "utterly", "absolutely", "completely"}
 NEGATION = {"not", "n't", "no", "never", "nothing", "nah", "nope", "cannot", "neither", "without"}
-ACRONYMS = {"lol", "omg", "idk", "btw", "fyi", "wtf", "smh", "lmao", "rofl", "tbh"}
+ACRONYMS = {"lol", "omg", "idk", "btw", "fyi", "wtf", "smh", "lmao", "rofl", "tbh", "bc", "ikr", "ig"}
 SWEARS = {"damn", "shit", "fuck", "bitch", "ass", "hell", "bastard", "dick", "piss"}
-
 
 def extract_post_features(post_text, doc, vader):
     """Return one post's structural, lexical, POS, and VADER features.

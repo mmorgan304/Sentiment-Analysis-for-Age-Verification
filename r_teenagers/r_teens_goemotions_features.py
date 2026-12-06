@@ -6,17 +6,18 @@ without PAN13's era-specific cleanup. Each CSV row represents an author.
 Use --limit for a quick sample; author counts and features then reflect only
 that sample, so an author may have only one sampled comment.
 By default, train a class-weighted proof-of-concept classifier and save a PNG
-beside the CSV. Use --visualize to choose its path or --no-visualize to skip
-it. Existing outputs are overwritten. Flair labels are self-reported, not
-verified ages; class-weighted model scores are not calibrated probabilities.
+and a full feature-importance CSV beside the feature CSV. Use --visualize to
+choose the PNG path or --no-visualize to skip classification and both outputs.
+Existing outputs are overwritten. Flair labels are self-reported, not verified
+ages; class-weighted model scores are not calibrated probabilities.
 GoEmotions uses the same model, 256-token truncation, sigmoid scores, and
-goemo_0 through goemo_27 indices as PAN13. Per-author means and population
-standard deviations are included alongside the original features. PyTorch
+label order as PAN13. Reddit features use emotion names rather than numeric
+indices. Per-author means and population standard deviations are included
+alongside the original features. PyTorch
 and transformers are required; the model is downloaded on first use.
 CUDA is used when available; CPU inference can be slow.
 From the repository root, run: python -m r_teenagers.r_teens_goemotions_features
-The top features are ranked by absolute standardized logistic-regression
-coefficient, not PAN13's LightGBM split importance.
+Top features are ranked by absolute standardized logistic-regression coefficient.
 """
 
 import argparse
@@ -26,7 +27,8 @@ import statistics
 import sys
 from pathlib import Path
 
-from goemotions import score_transformer_emotions
+from goemotions import GOEMOTIONS_LABELS, score_transformer_emotions
+from r_teenagers.classification import visualize_classification
 
 
 def extract_features(input_path, limit=None, device="auto", batch_size=16, goemotions_only=False):
@@ -101,8 +103,10 @@ def extract_features(input_path, limit=None, device="auto", batch_size=16, goemo
     emotions = score_transformer_emotions(
         [text for text, _ in posts], batch_size=batch_size, device=device
     )
-    if emotions.shape != (len(posts), 28):
-        raise ValueError(f"GoEmotions returned shape {emotions.shape}; expected ({len(posts)}, 28).")
+    if emotions.shape != (len(posts), len(GOEMOTIONS_LABELS)):
+        raise ValueError(
+            f"GoEmotions returned shape {emotions.shape}; expected ({len(posts)}, {len(GOEMOTIONS_LABELS)})."
+        )
 
     if goemotions_only:
         post_metrics = ((author, {}) for _, author in posts)
@@ -118,7 +122,7 @@ def extract_features(input_path, limit=None, device="auto", batch_size=16, goemo
             for doc, author in nlp.pipe(posts, as_tuples=True, batch_size=256)
         )
     for (author, metrics), scores in zip(post_metrics, emotions):
-        metrics.update({f"goemo_{index}": float(score) for index, score in enumerate(scores)})
+        metrics.update({f"goemo_{label}": float(score) for label, score in zip(GOEMOTIONS_LABELS, scores)})
         authors[author]["metrics"].append(metrics)
 
     rows = []
@@ -136,94 +140,6 @@ def extract_features(input_path, limit=None, device="auto", batch_size=16, goemo
             row[f"{feature}_std"] = statistics.pstdev(values)
         rows.append(row)
     return rows
-
-
-def visualize_classification(rows, output_path):
-    """Fit a flair classifier, report held-out metrics, and save its plots."""
-    from matplotlib.figure import Figure
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.metrics import (
-        average_precision_score,
-        balanced_accuracy_score,
-        classification_report,
-        confusion_matrix,
-        roc_auc_score,
-    )
-    from sklearn.model_selection import train_test_split
-    from sklearn.pipeline import make_pipeline
-    from sklearn.preprocessing import StandardScaler
-
-    # The positive class is under-18 flair; labels are self-reported, not verified.
-    labels = [not row["flaired_18_or_older"] for row in rows]
-    if labels.count(True) < 5 or labels.count(False) < 5:
-        raise ValueError("Classification requires at least 5 authors in each flair group.")
-    feature_names = [name for name in rows[0] if name.endswith(("_mean", "_std"))]
-    goemotions_only = all(name.startswith("goemo_") for name in feature_names)
-    features = [[row[name] for name in feature_names] for row in rows]
-    # Split by author and fit the scaler only on training rows to avoid leakage.
-    x_train, x_test, y_train, y_test = train_test_split(
-        features, labels, test_size=0.2, random_state=42, stratify=labels
-    )
-    model = make_pipeline(
-        StandardScaler(), LogisticRegression(max_iter=1000, random_state=42, class_weight="balanced")
-    )
-    model.fit(x_train, y_train)
-    predicted = model.predict(x_test)
-    probabilities = model.predict_proba(x_test)[:, 1]
-    matrix = confusion_matrix(y_test, predicted, labels=[False, True])
-    balanced = balanced_accuracy_score(y_test, predicted)
-    roc_auc = roc_auc_score(y_test, probabilities)
-    average_precision = average_precision_score(y_test, probabilities)
-
-    figure = Figure(figsize=(12, 5), constrained_layout=True)
-    distribution, confusion = figure.subplots(1, 2)
-    for label, name, color in (
-        (False, "Flair 18+", "#d07621"),
-        (True, "Flair under 18", "#326db0"),
-    ):
-        scores = [score for score, actual in zip(probabilities, y_test) if actual == label]
-        distribution.hist(scores, bins=20, range=(0, 1), density=True, alpha=0.55, label=name, color=color)
-    distribution.set(
-        title="Held-out classifier scores by flair",
-        xlabel="Class-weighted model score for flair under 18",
-        ylabel="Density within flair group",
-    )
-    distribution.legend()
-    image = confusion.imshow(matrix, cmap="Blues")
-    figure.colorbar(image, ax=confusion, label="Authors")
-    for i in range(2):
-        for j in range(2):
-            confusion.text(j, i, str(matrix[i, j]), ha="center", va="center",
-                           color="white" if matrix[i, j] > matrix.max() / 2 else "black")
-    confusion.set(
-        title=f"Holdout confusion matrix\nBalanced accuracy: {balanced:.3f}",
-        xlabel="Predicted flair group",
-        ylabel="Actual flair group",
-        xticks=[0, 1], xticklabels=["18+", "Under 18"],
-        yticks=[0, 1], yticklabels=["18+", "Under 18"],
-    )
-    feature_set = "GoEmotions" if goemotions_only else "Time-invariant + GoEmotions"
-    figure.suptitle(f"{feature_set} classifier: self-reported flair, not verified age")
-    with output_path.open("wb") as output:
-        figure.savefig(output, format="png", dpi=150)
-    print(f"Training: 18+ = {y_train.count(False)}, under 18 = {y_train.count(True)}; "
-          "using balanced class weights.")
-    print(f"Holdout: {len(y_test)} authors; positive class: flair under 18.")
-    print(f"Balanced accuracy: {balanced:.3f}; ROC-AUC: {roc_auc:.3f}; "
-          f"PR-AUC: {average_precision:.3f} (baseline: {sum(y_test) / len(y_test):.3f}).")
-    print(classification_report(
-        y_test, predicted, labels=[False, True], target_names=["Flair 18+", "Flair under 18"],
-        zero_division=0,
-    ))
-    # Magnitude ranks standardized coefficients; their signs indicate direction.
-    coefficients = model.named_steps["logisticregression"].coef_[0]
-    top_features = sorted(zip(feature_names, coefficients), key=lambda item: abs(item[1]), reverse=True)[:80]
-    feature_label = "GoEmotions" if goemotions_only else "time-invariant"
-    print(f"Top {len(top_features)} {feature_label} features "
-          "(standardized coefficients; positive favors under 18):")
-    for name, coefficient in top_features:
-        print(f"{name}: {coefficient:+.6f}")
-    print(f"Saved visualization to {output_path.resolve()}.")
 
 
 def main(goemotions_only=False):
@@ -244,20 +160,21 @@ def main(goemotions_only=False):
     visualization.add_argument("--visualize", type=Path, metavar="PNG",
                                help="Save the classifier plot to this PNG instead of beside the CSV")
     visualization.add_argument("--no-visualize", action="store_true",
-                               help="Only extract features; do not train or plot")
+                               help="Only extract features; do not train, plot, or export rankings")
     args = parser.parse_args()
     try:
         plot_path = None if args.no_visualize else (args.visualize or args.output.with_suffix(".png"))
+        ranking_path = None if args.no_visualize else args.output.with_name(f"{args.output.stem}_feature_importance.csv")
         paths = [args.input, args.output]
         if plot_path is not None:
-            paths.append(plot_path)
+            paths.extend([plot_path, ranking_path])
         # Resolve aliases and hard links before opening any output for writing.
         for index, first in enumerate(paths):
             for second in paths[index + 1:]:
                 if first.resolve() == second.resolve() or (
                     first.exists() and second.exists() and first.samefile(second)
                 ):
-                    raise ValueError("Input, CSV, and visualization paths must be different files.")
+                    raise ValueError("Input, feature CSV, visualization, and ranking paths must be different files.")
         if goemotions_only:
             rows = extract_features(args.input, args.limit, args.device, args.batch_size, goemotions_only=True)
         else:
@@ -267,7 +184,7 @@ def main(goemotions_only=False):
             writer.writeheader()
             writer.writerows(rows)
         if plot_path is not None:
-            visualize_classification(rows, plot_path)
+            visualize_classification(rows, plot_path, ranking_path)
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         print("If an output file was created, it may be incomplete.", file=sys.stderr)

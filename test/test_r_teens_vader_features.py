@@ -1,5 +1,7 @@
 import json
 import contextlib
+import csv
+import importlib
 import io
 import tempfile
 import unittest
@@ -8,8 +10,11 @@ from unittest.mock import patch
 
 from sklearn.linear_model import LogisticRegression
 
-from pan13_feature_extraction import CONFIG, extract_author_features
 from r_teenagers.r_teens_vader_features import extract_features, main, visualize_classification
+
+pan13 = importlib.import_module("PAN13 Author Profiling.scripts.pan13_feature_extraction")
+CONFIG = pan13.CONFIG
+extract_author_features = pan13.extract_author_features
 
 
 class RedditVaderTests(unittest.TestCase):
@@ -70,7 +75,7 @@ class RedditVaderTests(unittest.TestCase):
             rows = extract_features(path)
         authors = [{"author_id": "one", "age_group": "10s", "under_18": 1, "posts": posts}]
         with patch.dict(CONFIG, {"spacy_n_process": 1, "use_transformer": False}), \
-             patch("pan13_feature_extraction.spacy.prefer_gpu", return_value=False):
+             patch.object(pan13.spacy, "prefer_gpu", return_value=False):
             pan = extract_author_features(authors).iloc[0]
         self.assertEqual(
             {key for key in rows[0] if key.endswith(("_mean", "_std"))},
@@ -83,8 +88,8 @@ class RedditVaderTests(unittest.TestCase):
 
     def test_classifier_visualization_and_insufficient_classes(self):
         rows = []
-        for index in range(20):
-            adult = index < 15
+        for index in range(100):
+            adult = index < 75
             row = {
                 "author_id": f"author{index}",
                 "flaired_18_or_older": adult,
@@ -96,7 +101,7 @@ class RedditVaderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "plot.png"
             with self.assertRaisesRegex(ValueError, "at least 5 authors"):
-                visualize_classification(rows[:15], output)
+                visualize_classification(rows[:75], output)
             self.assertFalse(output.exists())
             printed = io.StringIO()
             fits = []
@@ -109,12 +114,12 @@ class RedditVaderTests(unittest.TestCase):
             with contextlib.redirect_stdout(printed), patch.object(LogisticRegression, "fit", new=record_fit):
                 visualize_classification(rows, output)
             self.assertIn("Balanced accuracy: 1.000", printed.getvalue())
-            self.assertIn("Top 15 time-invariant features (standardized coefficients", printed.getvalue())
+            self.assertIn("standardized coefficients", printed.getvalue())
             self.assertIn("word_count_mean:", printed.getvalue())
             self.assertEqual(output.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(fits[0][0], "balanced")
-            self.assertEqual(fits[0][1].count(False), 12)
-            self.assertEqual(fits[0][1].count(True), 4)
+            self.assertEqual(fits[0][1].count(False), 60)
+            self.assertEqual(fits[0][1].count(True), 20)
             output.write_bytes(b"old output")
             with contextlib.redirect_stdout(io.StringIO()):
                 visualize_classification(rows, output)
@@ -128,11 +133,12 @@ class RedditVaderTests(unittest.TestCase):
             output.write_text("old output", encoding="utf-8")
             rows = [{"author_id": "one", "flaired_18_or_older": False, "num_posts": 1}]
             with patch("sys.argv", ["reddit", str(source), str(output)]), \
-                 patch("r_teens_vader_features.extract_features", return_value=rows), \
-                 patch("r_teens_vader_features.visualize_classification") as plot, \
+                 patch("r_teenagers.r_teens_vader_features.extract_features", return_value=rows), \
+                 patch("r_teenagers.r_teens_vader_features.visualize_classification") as plot, \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(), 0)
-            plot.assert_called_once_with(rows, output.with_suffix(".png"))
+            plot.assert_called_once_with(rows, output.with_suffix(".png"),
+                                         output.with_name("features_feature_importance.csv"))
             self.assertIn("author_id", output.read_text(encoding="utf-8"))
             self.assertEqual(source.read_text(encoding="utf-8"), "original input")
 
@@ -141,7 +147,7 @@ class RedditVaderTests(unittest.TestCase):
                 self.assertEqual(main(), 1)
             self.assertEqual(source.read_text(encoding="utf-8"), "original input")
 
-    def test_feature_ranking_uses_fifteen_largest_absolute_coefficients(self):
+    def test_feature_ranking_uses_standardized_coefficient_magnitude(self):
         rows = []
         for index in range(30):
             row = {
@@ -149,7 +155,7 @@ class RedditVaderTests(unittest.TestCase):
                 "flaired_18_or_older": index < 15,
                 "num_posts": 2,
             }
-            row.update({f"feature_{n}_mean": (index * (n + 1)) % (n + 3) for n in range(20)})
+            row.update({f"feature_{n}_mean": (index * (n + 1)) % (n + 3) for n in range(90)})
             rows.append(row)
         fitted = []
         original_fit = LogisticRegression.fit
@@ -163,12 +169,20 @@ class RedditVaderTests(unittest.TestCase):
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed), patch.object(LogisticRegression, "fit", new=record_fit):
                 visualize_classification(rows, Path(directory) / "plot.png")
+            with (Path(directory) / "plot_feature_importance.csv").open(encoding="utf-8", newline="") as source:
+                ranking = list(csv.DictReader(source))
         feature_names = [name for name in rows[0] if name.endswith(("_mean", "_std"))]
         expected = sorted(
             zip(feature_names, fitted[0].coef_[0]), key=lambda item: abs(item[1]), reverse=True
-        )[:15]
-        lines = printed.getvalue().split("Top 15 time-invariant features", 1)[1].splitlines()[1:16]
-        self.assertEqual(lines, [f"{name}: {coefficient:+.6f}" for name, coefficient in expected])
+        )
+        self.assertEqual(len(ranking), 90)
+        for rank, (actual, (name, coefficient)) in enumerate(zip(ranking, expected), 1):
+            self.assertEqual(int(actual["rank"]), rank)
+            self.assertEqual(actual["feature"], name)
+            self.assertAlmostEqual(float(actual["coefficient"]), coefficient)
+            self.assertAlmostEqual(float(actual["absolute_coefficient"]), abs(coefficient))
+        lines = printed.getvalue().split("positive favors under 18):", 1)[1].splitlines()[1:81]
+        self.assertEqual(lines, [f"{name}: {coefficient:+.6f}" for name, coefficient in expected[:80]])
 
 if __name__ == "__main__":
     unittest.main()
