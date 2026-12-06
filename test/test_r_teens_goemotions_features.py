@@ -14,17 +14,102 @@ from unittest.mock import mock_open, patch
 import numpy as np
 import torch
 from sklearn.linear_model import LogisticRegression
+from sklearn.inspection import permutation_importance
 from sklearn.model_selection import train_test_split
+from sklearn.naive_bayes import GaussianNB
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from goemotions import GOEMOTIONS_LABELS, score_transformer_emotions
 from r_teenagers.r_teens_goemotions_features import extract_features
 from r_teenagers.r_teens_vader_features import extract_features as extract_baseline
+from r_teenagers.classification_naive_bayes import visualize_classification as visualize_naive_bayes
 from r_teenagers import r_teens_goemotions_features, r_teens_vader_features
 
 
 class RedditGoEmotionsTests(unittest.TestCase):
+    def test_naive_bayes_ranking_uses_holdout_permutation_importance(self):
+        rows = []
+        for index in range(60):
+            adult = index < 40
+            row = {"author_id": str(index), "flaired_18_or_older": adult, "num_posts": 2}
+            row["signal_mean"] = float(adult) + (index % 5) / 10
+            row.update({f"feature_{n}_mean": float((index * (n + 1)) % (n + 7)) for n in range(85)})
+            rows.append(row)
+        names = [name for name in rows[0] if name.endswith(("_mean", "_std"))]
+        features = [[row[name] for name in names] for row in rows]
+        labels = [not row["flaired_18_or_older"] for row in rows]
+        x_train, x_test, y_train, y_test = train_test_split(
+            features, labels, test_size=0.2, random_state=42, stratify=labels
+        )
+        reference = make_pipeline(StandardScaler(), GaussianNB(priors=[0.5, 0.5]))
+        reference.fit(x_train, y_train)
+        importance = permutation_importance(
+            reference, np.asarray(x_test), y_test, scoring="balanced_accuracy",
+            n_repeats=5, random_state=42,
+        )
+        expected = sorted(zip(names, importance.importances_mean, importance.importances_std),
+                          key=lambda item: item[1], reverse=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "plot.png"
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                visualize_naive_bayes(rows, output)
+            self.assertEqual(output.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+            with output.with_name("plot_feature_importance.csv").open(encoding="utf-8", newline="") as source:
+                ranking = list(csv.DictReader(source))
+        self.assertIn("using equal class priors", printed.getvalue())
+        self.assertIn("Holdout: 12 authors", printed.getvalue())
+        self.assertIn("Top 80", printed.getvalue())
+        self.assertEqual(len(ranking), 86)
+        for rank, (actual, (name, mean, std)) in enumerate(zip(ranking, expected), 1):
+            self.assertEqual(int(actual["rank"]), rank)
+            self.assertEqual(actual["feature"], name)
+            self.assertAlmostEqual(float(actual["mean_balanced_accuracy_decrease"]), mean)
+            self.assertAlmostEqual(float(actual["std_balanced_accuracy_decrease"]), std)
+
+    def test_naive_bayes_cli_selection_for_all_feature_variants(self):
+        variants = (
+            (r_teens_vader_features, False),
+            (r_teens_goemotions_features, False),
+            (r_teens_goemotions_features, True),
+        )
+        for module, emotion_only in variants:
+            with self.subTest(module=module.__name__, emotion_only=emotion_only), \
+                 tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "input.jsonl"
+                output = Path(directory) / "features.csv"
+                ranking = output.with_name("features_naive_bayes_feature_importance.csv")
+                plot = output.with_name("features_naive_bayes.png")
+                linear_plot = output.with_suffix(".png")
+                source.write_text("original", encoding="utf-8")
+                linear_plot.write_bytes(b"existing linear plot")
+                rows = [{"author_id": str(i), "flaired_18_or_older": i < 10,
+                         "num_posts": 1, "goemo_joy_mean": float(i)} for i in range(20)]
+
+                def run(arguments):
+                    with patch("sys.argv", ["reddit", *arguments]), \
+                         patch.object(module, "extract_features", return_value=rows), \
+                         contextlib.redirect_stdout(io.StringIO()), \
+                         contextlib.redirect_stderr(io.StringIO()):
+                        if module is r_teens_goemotions_features:
+                            return module.main(goemotions_only=emotion_only)
+                        return module.main()
+
+                args = [str(source), str(output), "--classifier", "naive-bayes"]
+                self.assertEqual(run([*args, "--no-visualize"]), 0)
+                self.assertFalse(plot.exists())
+                self.assertFalse(ranking.exists())
+                self.assertEqual(run(args), 0)
+                self.assertEqual(plot.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertTrue(ranking.exists())
+                self.assertEqual(linear_plot.read_bytes(), b"existing linear plot")
+                old_ranking = ranking.read_bytes()
+                self.assertEqual(run([*args, "--visualize", str(ranking)]), 1)
+                self.assertEqual(ranking.read_bytes(), old_ranking)
+
     def test_module_entry_point_works_without_pythonpath(self):
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)

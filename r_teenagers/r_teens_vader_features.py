@@ -5,12 +5,14 @@ labels and authors with fewer than two usable comments. Scores are computed
 without PAN13's era-specific cleanup. Each CSV row represents an author.
 Use --limit for a quick sample; author counts and features then reflect only
 that sample, so an author may have only one sampled comment.
-By default, train a class-weighted proof-of-concept classifier and save a PNG
+By default, train a class-weighted logistic classifier and save a PNG
 and a full feature-importance CSV beside the feature CSV. Use --visualize to
 choose the PNG path or --no-visualize to skip classification and both outputs.
+Use --classifier naive-bayes to select Gaussian Naive Bayes instead.
 Existing outputs are overwritten. Flair labels are self-reported, not verified
-ages; class-weighted model scores are not calibrated probabilities.
-Top features are ranked by absolute standardized logistic-regression coefficient.
+ages; model scores are not necessarily calibrated probabilities.
+Logistic features are ranked by absolute standardized coefficients; Naive Bayes
+features are ranked by holdout permutation importance.
 """
 
 import argparse
@@ -25,6 +27,7 @@ from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from time_invariant_features import extract_post_features
 from r_teenagers.classification import visualize_classification
+from r_teenagers.classification_naive_bayes import visualize_classification as visualize_naive_bayes
 
 
 def extract_features(input_path, limit=None):
@@ -111,6 +114,8 @@ def main():
     parser.add_argument("input", nargs="?", type=Path, default=Path(__file__).with_name("r_teens_dump_cleaned_filtered.json"))
     parser.add_argument("output", nargs="?", type=Path, default=Path("r_teens_vader_features.csv"))
     parser.add_argument("--limit", type=int, help="Process only the first N comments")
+    parser.add_argument("--classifier", choices=("logistic", "naive-bayes"), default="logistic",
+                        help="Classifier for visualization and ranking (default: logistic)")
     visualization = parser.add_mutually_exclusive_group()
     visualization.add_argument("--visualize", type=Path, metavar="PNG",
                                help="Save the classifier plot to this PNG instead of beside the CSV")
@@ -118,8 +123,13 @@ def main():
                                help="Only extract features; do not train, plot, or export rankings")
     args = parser.parse_args()
     try:
-        plot_path = None if args.no_visualize else (args.visualize or args.output.with_suffix(".png"))
-        ranking_path = None if args.no_visualize else args.output.with_name(f"{args.output.stem}_feature_importance.csv")
+        model_suffix = "_naive_bayes" if args.classifier == "naive-bayes" else ""
+        plot_path = None if args.no_visualize else (
+            args.visualize or args.output.with_name(f"{args.output.stem}{model_suffix}.png")
+        )
+        ranking_path = None if args.no_visualize else args.output.with_name(
+            f"{args.output.stem}{model_suffix}_feature_importance.csv"
+        )
         paths = [args.input, args.output]
         if plot_path is not None:
             paths.extend([plot_path, ranking_path])
@@ -136,7 +146,8 @@ def main():
             writer.writeheader()
             writer.writerows(rows)
         if plot_path is not None:
-            visualize_classification(rows, plot_path, ranking_path)
+            classifier = visualize_naive_bayes if args.classifier == "naive-bayes" else visualize_classification
+            classifier(rows, plot_path, ranking_path)
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         print("If an output file was created, it may be incomplete.", file=sys.stderr)

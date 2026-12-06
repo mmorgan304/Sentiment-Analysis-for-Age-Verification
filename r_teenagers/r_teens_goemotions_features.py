@@ -5,11 +5,12 @@ labels and authors with fewer than two usable comments. Scores are computed
 without PAN13's era-specific cleanup. Each CSV row represents an author.
 Use --limit for a quick sample; author counts and features then reflect only
 that sample, so an author may have only one sampled comment.
-By default, train a class-weighted proof-of-concept classifier and save a PNG
+By default, train a class-weighted logistic classifier and save a PNG
 and a full feature-importance CSV beside the feature CSV. Use --visualize to
 choose the PNG path or --no-visualize to skip classification and both outputs.
+Use --classifier naive-bayes to select Gaussian Naive Bayes instead.
 Existing outputs are overwritten. Flair labels are self-reported, not verified
-ages; class-weighted model scores are not calibrated probabilities.
+ages; model scores are not necessarily calibrated probabilities.
 GoEmotions uses the same model, 256-token truncation, sigmoid scores, and
 label order as PAN13. Reddit features use emotion names rather than numeric
 indices. Per-author means and population standard deviations are included
@@ -17,7 +18,8 @@ alongside the original features. PyTorch
 and transformers are required; the model is downloaded on first use.
 CUDA is used when available; CPU inference can be slow.
 From the repository root, run: python -m r_teenagers.r_teens_goemotions_features
-Top features are ranked by absolute standardized logistic-regression coefficient.
+Logistic features are ranked by absolute standardized coefficients; Naive Bayes
+features are ranked by holdout permutation importance.
 """
 
 import argparse
@@ -29,6 +31,7 @@ from pathlib import Path
 
 from goemotions import GOEMOTIONS_LABELS, score_transformer_emotions
 from r_teenagers.classification import visualize_classification
+from r_teenagers.classification_naive_bayes import visualize_classification as visualize_naive_bayes
 
 
 def extract_features(input_path, limit=None, device="auto", batch_size=16, goemotions_only=False):
@@ -153,6 +156,8 @@ def main(goemotions_only=False):
     default_output = "r_teens_goemotions_only_features.csv" if goemotions_only else "r_teens_goemotions_features.csv"
     parser.add_argument("output", nargs="?", type=Path, default=Path(default_output))
     parser.add_argument("--limit", type=int, help="Process only the first N comments")
+    parser.add_argument("--classifier", choices=("logistic", "naive-bayes"), default="logistic",
+                        help="Classifier for visualization and ranking (default: logistic)")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto",
                         help="GoEmotions inference device (default: auto)")
     parser.add_argument("--batch-size", type=int, default=16, help="GoEmotions batch size (default: 16)")
@@ -163,8 +168,13 @@ def main(goemotions_only=False):
                                help="Only extract features; do not train, plot, or export rankings")
     args = parser.parse_args()
     try:
-        plot_path = None if args.no_visualize else (args.visualize or args.output.with_suffix(".png"))
-        ranking_path = None if args.no_visualize else args.output.with_name(f"{args.output.stem}_feature_importance.csv")
+        model_suffix = "_naive_bayes" if args.classifier == "naive-bayes" else ""
+        plot_path = None if args.no_visualize else (
+            args.visualize or args.output.with_name(f"{args.output.stem}{model_suffix}.png")
+        )
+        ranking_path = None if args.no_visualize else args.output.with_name(
+            f"{args.output.stem}{model_suffix}_feature_importance.csv"
+        )
         paths = [args.input, args.output]
         if plot_path is not None:
             paths.extend([plot_path, ranking_path])
@@ -184,7 +194,8 @@ def main(goemotions_only=False):
             writer.writeheader()
             writer.writerows(rows)
         if plot_path is not None:
-            visualize_classification(rows, plot_path, ranking_path)
+            classifier = visualize_naive_bayes if args.classifier == "naive-bayes" else visualize_classification
+            classifier(rows, plot_path, ranking_path)
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         print("If an output file was created, it may be incomplete.", file=sys.stderr)
