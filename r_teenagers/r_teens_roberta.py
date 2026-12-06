@@ -2,9 +2,10 @@
 
 Run from the repository root with ``python -m r_teenagers.r_teens_roberta``.
 The input is the cleaned JSON Lines dataset used by the feature scripts.
-Authors are split before training; held-out comment scores are averaged per
-author. Scores are not necessarily calibrated probabilities, and flair is
-self-reported rather than verified age.
+Authors are split before training; a separate author-level validation set selects
+the best epoch. Held-out comment scores are averaged per author. Scores are not
+necessarily calibrated probabilities, and flair is self-reported rather than
+verified age.
 """
 
 import argparse
@@ -77,7 +78,7 @@ def split_authors(authors):
 
 
 def training_examples(authors):
-    """Weight each author equally within its flair group, regardless of post count."""
+    """Assign sampling weights that balance flair groups and authors within each group."""
     class_counts = [sum((not author["adult"]) == label for author in authors) for label in (0, 1)]
     total_posts = sum(len(author["posts"]) for author in authors)
     examples = []
@@ -88,11 +89,48 @@ def training_examples(authors):
     return examples
 
 
-def train_and_score(train_authors, test_authors, device="auto", epochs=3, batch_size=8, max_length=256):
-    """Fine-tune on training comments and average held-out scores per author."""
+def split_training_authors(authors):
+    """Reserve a stratified validation set from the original training authors."""
+    from sklearn.model_selection import train_test_split
+
+    labels = [not author["adult"] for author in authors]
+    train, validation = train_test_split(
+        authors, test_size=0.2, random_state=42, stratify=labels
+    )
+    if len({author["adult"] for author in train}) != 2 or len({author["adult"] for author in validation}) != 2:
+        raise ValueError("Both training and validation require authors from each flair group.")
+    return train, validation
+
+
+def score_authors(model, tokenizer, authors, device, batch_size, max_length):
+    """Average comment-level under-18 scores for each author."""
+    import torch
+    from torch.utils.data import DataLoader
+
+    examples = [(text, index) for index, author in enumerate(authors) for text in author["posts"]]
+    loader = DataLoader(examples, batch_size=batch_size, shuffle=False)
+    sums = [0.0] * len(authors)
+    counts = [0] * len(authors)
+    model.eval()
+    with torch.inference_mode():
+        for texts, author_indices in loader:
+            inputs = tokenizer(
+                list(texts), padding=True, truncation=True, max_length=max_length, return_tensors="pt"
+            ).to(device)
+            scores = model(**inputs).logits.softmax(dim=1)[:, 1].cpu().tolist()
+            for index, score in zip(author_indices.tolist(), scores):
+                sums[index] += score
+                counts[index] += 1
+    return [total / count for total, count in zip(sums, counts)]
+
+
+def train_and_score(train_authors, validation_authors, test_authors, device="auto", epochs=3, batch_size=8,
+                    max_length=256):
+    """Fine-tune on sampled comments and evaluate the best validation epoch."""
     import torch
     from torch.nn import functional as F
-    from torch.utils.data import DataLoader
+    from torch.utils.data import DataLoader, WeightedRandomSampler
+    from sklearn.metrics import balanced_accuracy_score, roc_auc_score
     from tqdm import tqdm
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -112,45 +150,46 @@ def train_and_score(train_authors, test_authors, device="auto", epochs=3, batch_
     model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME, num_labels=2).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5)
     train_examples = training_examples(train_authors)
-    train_loader = DataLoader(
-        train_examples, batch_size=batch_size, shuffle=True,
+    sampler = WeightedRandomSampler(
+        [weight for _, _, weight in train_examples], num_samples=len(train_examples), replacement=True,
         generator=torch.Generator().manual_seed(42),
     )
-    print(f"Fine-tuning {MODEL_NAME} on {len(train_examples)} comments using {device}.")
+    train_loader = DataLoader(train_examples, batch_size=batch_size, sampler=sampler)
+    validation_labels = [not author["adult"] for author in validation_authors]
+    best_key = None
+    best_state = None
+    best_epoch = None
+    print(f"Fine-tuning {MODEL_NAME} with {len(train_examples)} sampled comments per epoch using {device}.")
     for epoch in range(epochs):
         model.train()
         loss_sum = 0.0
-        for texts, labels, weights in tqdm(train_loader, desc=f"Epoch {epoch + 1}/{epochs}", unit="batch"):
+        for texts, labels, _ in tqdm(train_loader, desc=f"Epoch {epoch + 1}/{epochs}", unit="batch"):
             inputs = tokenizer(
                 list(texts), padding=True, truncation=True, max_length=max_length, return_tensors="pt"
             ).to(device)
             labels = labels.to(device)
-            weights = weights.to(device=device, dtype=torch.float32)
             optimizer.zero_grad()
             logits = model(**inputs).logits
-            loss = (F.cross_entropy(logits, labels, reduction="none") * weights).mean()
+            loss = F.cross_entropy(logits, labels)
             loss.backward()
             optimizer.step()
             loss_sum += loss.item() * len(texts)
-        print(f"Epoch {epoch + 1}/{epochs}: weighted training loss {loss_sum / len(train_examples):.4f}.")
-
-    test_examples = [
-        (text, index) for index, author in enumerate(test_authors) for text in author["posts"]
-    ]
-    test_loader = DataLoader(test_examples, batch_size=batch_size, shuffle=False)
-    sums = [0.0] * len(test_authors)
-    counts = [0] * len(test_authors)
-    model.eval()
-    with torch.inference_mode():
-        for texts, author_indices in test_loader:
-            inputs = tokenizer(
-                list(texts), padding=True, truncation=True, max_length=max_length, return_tensors="pt"
-            ).to(device)
-            scores = model(**inputs).logits.softmax(dim=1)[:, 1].cpu().tolist()
-            for index, score in zip(author_indices.tolist(), scores):
-                sums[index] += score
-                counts[index] += 1
-    return [total / count for total, count in zip(sums, counts)]
+        validation_scores = score_authors(model, tokenizer, validation_authors, device, batch_size, max_length)
+        balanced = balanced_accuracy_score(validation_labels, [score >= 0.5 for score in validation_scores])
+        roc_auc = roc_auc_score(validation_labels, validation_scores)
+        print(f"Epoch {epoch + 1}/{epochs}: training loss {loss_sum / len(train_examples):.4f}; "
+              f"validation balanced accuracy {balanced:.3f}; ROC-AUC {roc_auc:.3f}; "
+              f"score range {min(validation_scores):.6f}-{max(validation_scores):.6f}.")
+        key = (balanced, roc_auc)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_epoch = epoch + 1
+            best_state = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
+    if best_state is None:
+        raise RuntimeError("Training did not select a validation epoch.")
+    model.load_state_dict(best_state)
+    print(f"Selected epoch {best_epoch} using author-level validation.")
+    return score_authors(model, tokenizer, test_authors, device, batch_size, max_length)
 
 
 def main():
@@ -176,16 +215,18 @@ def main():
                 ):
                     raise ValueError("Input, predictions CSV, and visualization paths must be different files.")
         authors = load_authors(args.input, args.limit)
-        train_authors, test_authors = split_authors(authors)
+        original_train, test_authors = split_authors(authors)
+        train_authors, validation_authors = split_training_authors(original_train)
+        print(f"Validation: {len(validation_authors)} authors; final holdout: {len(test_authors)} authors.")
         scores = train_and_score(
-            train_authors, test_authors, args.device, args.epochs, args.batch_size, args.max_length
+            train_authors, validation_authors, test_authors, args.device, args.epochs, args.batch_size, args.max_length
         )
         y_train = [not author["adult"] for author in train_authors]
         y_test = [not author["adult"] for author in test_authors]
         predicted = [score >= 0.5 for score in scores]
         report_classification(
             y_train, y_test, predicted, scores, plot_path, "Raw comment text",
-            "using balanced author and flair-group loss weights",
+            "using balanced author and flair-group sampling",
             "Mean comment score for flair under 18", model_name="RoBERTa",
         )
         with args.output.open("w", encoding="utf-8", newline="") as output:

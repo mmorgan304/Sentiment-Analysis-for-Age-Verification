@@ -86,14 +86,25 @@ at most 256 tokens per comment; use `--epochs`, `--batch-size`, or
 `--max-length` to change them. Use a smaller batch size if GPU memory is
 insufficient. `--device cpu` is available but training may be very slow.
 
-The script splits authors before training and uses the same stratified 80/20
-split as the feature classifiers when the input and `--limit` are the same.
-Its loss gives equal total weight to each flair group and, within a group, to
-each author, regardless of comment count. It averages held-out comment scores
-per author and uses a 0.5 threshold. The plot and held-out predictions are
+The script uses the same stratified 80/20 author holdout as the feature
+classifiers when the input and `--limit` are the same. It reserves 20% of the
+remaining training authors for validation, stratified by flair. Training samples
+comments with replacement, giving each flair group equal probability and each
+author within a group equal probability, regardless of comment count. Each
+epoch samples as many comments as there are in the training subset.
+
+After each epoch, the script averages comment scores per validation author and
+selects the epoch with the best balanced accuracy at a 0.5 threshold, breaking
+ties by validation ROC-AUC. It then evaluates that epoch once on the final
+holdout, also averaging comment scores per author and using a 0.5 threshold.
+Training loss, validation metrics, and the validation score range are reported
+each epoch; a nearly constant range can indicate a collapsed model. The model
+is kept in memory for epoch selection, but not saved to disk. The plot and held-out predictions are
 written to `r_teens_roberta_predictions.png` and
 `r_teens_roberta_predictions.csv` by default; existing files are overwritten.
-The CSV includes author IDs. The fine-tuned model itself is not saved.
+The CSV includes author IDs.
+Repeatedly using holdout results to guide experiments can bias comparisons;
+use a fresh test set for a final unbiased assessment.
 
 This model uses raw text only, not the VADER, GoEmotions, or other engineered
 features. GoEmotions already uses a RoBERTa model fine-tuned for emotions; this
