@@ -14,6 +14,10 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import roc_auc_score, average_precision_score, balanced_accuracy_score, classification_report, confusion_matrix, precision_recall_curve
 import lightgbm as lgb
+from time_invariant_features import (
+    FIRST_SG, FIRST_PL, SECOND_P, THIRD_SG, THIRD_PL, ABSOLUTIST,
+    HEDGES, INTENSIFIERS, NEGATION, ACRONYMS, SWEARS, extract_post_features,
+)
 
 # ==========================================
 # 1. CONFIGURATION
@@ -51,18 +55,6 @@ OUTPUT_FEATURES = (
 # ==========================================
 # 2. CLOSED-CLASS LEXICONS (TIME-INVARIANT)
 # ==========================================
-FIRST_SG = {"i", "me", "my", "mine", "myself"}
-FIRST_PL = {"we", "us", "our", "ours", "ourselves"}
-SECOND_P = {"you", "your", "yours", "yourself", "yourselves"}
-THIRD_SG = {"he", "him", "his", "himself", "she", "her", "hers", "herself", "it", "its", "itself"}
-THIRD_PL = {"they", "them", "their", "theirs", "themselves"}
-ABSOLUTIST = {"always", "never", "everyone", "nobody", "everything", "nothing", "forever", "all", "none"}
-HEDGES = {"maybe", "probably", "guess", "honestly", "basically", "though", "somewhat", "apparently"}
-INTENSIFIERS = {"so", "really", "literally", "super", "very", "extremely", "totally"}
-NEGATION = {"not", "n't", "no", "never", "nothing", "nah", "nope"}
-ACRONYMS = {"lol", "omg", "idk", "btw", "fyi", "wtf"}
-SWEARS = {"damn", "shit", "fuck", "bitch", "crap", "ass", "hell"}
-
 URL_RE = re.compile(r"https?://\S+|www\.\S+")
 EMOTICON_RE = re.compile(r"[:;=8][\-o\*\']?[\)\]\(\[dDpP/\:\}\{@\|\\]|<3|\bXD+\b", re.IGNORECASE)
 
@@ -77,6 +69,7 @@ def clean_era_noise(text: str) -> str:
 # 3. LOAD PAN13 XML FILES
 # ==========================================
 def read_truth(truth_path: str):
+    """Read author labels and retain the adversarial marker from duplicate entries."""
     truth = {}
     with open(truth_path, encoding="utf-8") as f:
         for line_number, line in enumerate(f, 1):
@@ -98,6 +91,7 @@ def read_truth(truth_path: str):
 
 
 def attach_adversarial_labels(df: pd.DataFrame, truth_paths: tuple[str, ...]) -> pd.DataFrame:
+    """Attach current adversarial labels, checking cached IDs and age groups."""
     # Join current truth labels even when features come from an older cache.
     truth = {}
     for path in truth_paths:
@@ -119,6 +113,7 @@ def attach_adversarial_labels(df: pd.DataFrame, truth_paths: tuple[str, ...]) ->
 
 
 def load_authors(folder_path: str, max_per_class=None, min_posts=3, truth_path=None, additional_corpora=()):
+    """Load labeled English authors with enough usable PAN13 conversations."""
     if max_per_class is not None and max_per_class < 1:
         raise ValueError("max_per_class must be positive or None")
     if min_posts < 1:
@@ -153,6 +148,7 @@ def load_authors(folder_path: str, max_per_class=None, min_posts=3, truth_path=N
                 label = 1 if age_group == "10s" else 0
                 by_class[label].append((fp, author_id, age_group, label))
 
+    # Shuffle before applying any per-class cap so file order does not decide the sample.
     rng = random.Random(42)
     for label in (0, 1):
         rng.shuffle(by_class[label])
@@ -187,20 +183,21 @@ def load_authors(folder_path: str, max_per_class=None, min_posts=3, truth_path=N
 # ==========================================
 # 4. OPTIONAL GPU TRANSFORMER EMOTION SCORER
 # ==========================================
-def score_transformer_emotions(all_posts: list[str], batch_size: int = 128) -> np.ndarray:
-    """Runs GoEmotions on GPU and returns (N_posts, 28) probability matrix."""
+def score_transformer_emotions(all_posts: list[str], batch_size: int = 128, device: str = "cuda") -> np.ndarray:
+    """Return a (posts, 28) matrix of independent GoEmotions sigmoid scores."""
     import torch
     from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
     model_name = "SamLowe/roberta-base-go_emotions"
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSequenceClassification.from_pretrained(model_name).cuda().eval()
+    model = AutoModelForSequenceClassification.from_pretrained(model_name).to(device).eval()
 
     probs_list = []
+    # Inference needs no gradients; truncation matches the PAN13 feature setup.
     with torch.no_grad():
-        for i in tqdm(range(0, len(all_posts), batch_size), desc="GPU GoEmotions"):
+        for i in tqdm(range(0, len(all_posts), batch_size), desc=f"GoEmotions ({device})"):
             batch = all_posts[i : i + batch_size]
-            enc = tokenizer(batch, padding=True, truncation=True, max_length=256, return_tensors="pt").to("cuda")
+            enc = tokenizer(batch, padding=True, truncation=True, max_length=256, return_tensors="pt").to(device)
             logits = model(**enc).logits
             probs = torch.sigmoid(logits).cpu().numpy()
             probs_list.append(probs)
@@ -210,6 +207,7 @@ def score_transformer_emotions(all_posts: list[str], batch_size: int = 128) -> n
 # 5. TIME-INVARIANT FEATURE EXTRACTION
 # ==========================================
 def extract_author_features(authors: list[dict]) -> pd.DataFrame:
+    """Extract per-post features and aggregate them into one row per author."""
     # GPU selection applies to spaCy extraction; cached features skip this step.
     if spacy.prefer_gpu():
         print("spaCy: using GPU.")
@@ -218,7 +216,7 @@ def extract_author_features(authors: list[dict]) -> pd.DataFrame:
     nlp = spacy.load("en_core_web_sm", disable=["ner"])
     vader = SentimentIntensityAnalyzer()
 
-    # Flatten all posts for vectorized batch processing
+    # Flatten posts for batching and retain offsets for author-level aggregation.
     flat_posts = []
     author_slices = []
     idx = 0
@@ -241,56 +239,11 @@ def extract_author_features(authors: list[dict]) -> pd.DataFrame:
     # Extract per-post structural & affective metrics
     post_metrics = []
     for post_text, doc in zip(flat_posts, docs):
-        words = [t for t in doc if t.is_alpha]
-        n_words = max(1, len(words))
-        # Lowercase for lexicon matching while retaining original case for caps_word_rate.
-        lower_words = [t.text.lower() for t in words]
-        sents = list(doc.sents)
-        n_sents = max(1, len(sents))
-
-        vs = vader.polarity_scores(post_text)
-        pos_counts = doc.count_by(spacy.attrs.POS)
-
-        post_metrics.append({
-            "word_count": len(words),
-            "avg_word_len": np.mean([len(w) for w in lower_words]) if lower_words else 0.0,
-            "avg_sent_len": len(words) / n_sents,
-            "ttr": len(set(lower_words)) / n_words,
-            # Punctuation & paralinguistics (per 100 words)
-            "excl_rate": post_text.count("!") * 100.0 / n_words,
-            "quest_rate": post_text.count("?") * 100.0 / n_words,
-            "comma_per_sent": post_text.count(",") / n_sents,
-            "multi_punct": len(re.findall(r"[!?]{2,}", post_text)) * 100.0 / n_words,
-            "caps_word_rate": sum(1 for t in words if len(t.text) > 1 and t.text.isupper()) * 100.0 / n_words,
-            # Closed-class function words (per 100 words)
-            "first_sg_rate": sum(1 for w in lower_words if w in FIRST_SG) * 100.0 / n_words,
-            "first_pl_rate": sum(1 for w in lower_words if w in FIRST_PL) * 100.0 / n_words,
-            "second_p_rate": sum(1 for w in lower_words if w in SECOND_P) * 100.0 / n_words,
-            "third_sg_rate": sum(1 for w in lower_words if w in THIRD_SG) * 100.0 / n_words,
-            "third_pl_rate": sum(1 for w in lower_words if w in THIRD_PL) * 100.0 / n_words,
-            "absolutist_rate": sum(1 for w in lower_words if w in ABSOLUTIST) * 100.0 / n_words,
-            "hedge_rate": sum(1 for w in lower_words if w in HEDGES) * 100.0 / n_words,
-            "intensifier_rate": sum(1 for w in lower_words if w in INTENSIFIERS) * 100.0 / n_words,
-            "negation_rate": sum(1 for w in lower_words if w in NEGATION) * 100.0 / n_words,
-            "acronym_rate": sum(1 for w in lower_words if w in ACRONYMS) * 100.0 / n_words,
-            "swear_rate": sum(1 for w in lower_words if w in SWEARS) * 100.0 / n_words,
-            # Universal POS ratios
-            "pos_pron": pos_counts.get(spacy.parts_of_speech.PRON, 0) / n_words,
-            "pos_noun": pos_counts.get(spacy.parts_of_speech.NOUN, 0) / n_words,
-            "pos_adj": pos_counts.get(spacy.parts_of_speech.ADJ, 0) / n_words,
-            "pos_adv": pos_counts.get(spacy.parts_of_speech.ADV, 0) / n_words,
-            "pos_intj": pos_counts.get(spacy.parts_of_speech.INTJ, 0) / n_words,
-            "pos_sconj": pos_counts.get(spacy.parts_of_speech.SCONJ, 0) / n_words,
-            "pos_cconj": pos_counts.get(spacy.parts_of_speech.CCONJ, 0) / n_words,
-            # VADER affect
-            "vader_compound": vs["compound"],
-            "vader_pos": vs["pos"],
-            "vader_neg": vs["neg"],
-        })
+        post_metrics.append(extract_post_features(post_text, doc, vader))
 
     post_df = pd.DataFrame(post_metrics)
 
-    # Aggregate post-level metrics to author-level (Mean + Volatility Std)
+    # Population standard deviation summarizes variation across an author's posts.
     feature_cols = list(post_df.columns)
     author_rows = []
     for a, (start, end) in zip(authors, author_slices):
@@ -321,6 +274,7 @@ def extract_author_features(authors: list[dict]) -> pd.DataFrame:
 # 6. TRAIN & EVALUATE LIGHTGBM (Z-SCORED)
 # ==========================================
 def select_threshold(y_true: np.ndarray, scores: np.ndarray, min_precision: float):
+    """Choose the validation threshold with maximum recall at the target precision."""
     if not 0 < min_precision <= 1:
         raise ValueError("Minimum precision must be greater than 0 and at most 1.")
     precision, recall, thresholds = precision_recall_curve(y_true, scores)
@@ -335,6 +289,7 @@ def select_threshold(y_true: np.ndarray, scores: np.ndarray, min_precision: floa
 
 
 def train_and_evaluate(df: pd.DataFrame):
+    """Train LightGBM, select a validation threshold, and evaluate held-out authors."""
     meta_cols = ["author_id", "age_group", "under_18", "is_adversarial"]
     missing_cols = set(meta_cols) - set(df.columns)
     if df.empty or missing_cols:
