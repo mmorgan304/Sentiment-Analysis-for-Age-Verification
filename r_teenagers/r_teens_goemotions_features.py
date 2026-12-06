@@ -26,17 +26,15 @@ import statistics
 import sys
 from pathlib import Path
 
-import spacy
-from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
-
 from goemotions import score_transformer_emotions
-from time_invariant_features import extract_post_features
 
-def extract_features(input_path, limit=None, device="auto", batch_size=16):
+
+def extract_features(input_path, limit=None, device="auto", batch_size=16, goemotions_only=False):
     """Summarize post features and GoEmotions scores for each sampled author.
 
     The optional limit applies to comments, not authors. Emotion scores are
     aggregated using the same means and population deviations as other features.
+    When goemotions_only is true, skip spaCy, VADER, and all other post features.
     """
     if limit is not None and limit < 1:
         raise ValueError("The comment limit must be positive.")
@@ -93,7 +91,7 @@ def extract_features(input_path, limit=None, device="auto", batch_size=16):
     elif device != "cpu" and device != "cuda":
         raise ValueError("Device must be auto, cpu, or cuda.")
 
-    # This shared ordering aligns each emotion-score row with its spaCy Doc.
+    # This shared ordering aligns each emotion-score row with its author.
     posts = [
         (text, author)
         for author, entry in authors.items()
@@ -106,10 +104,20 @@ def extract_features(input_path, limit=None, device="auto", batch_size=16):
     if emotions.shape != (len(posts), 28):
         raise ValueError(f"GoEmotions returned shape {emotions.shape}; expected ({len(posts)}, 28).")
 
-    analyzer = SentimentIntensityAnalyzer()
-    nlp = spacy.load("en_core_web_sm", disable=["ner"])
-    for (doc, author), scores in zip(nlp.pipe(posts, as_tuples=True, batch_size=256), emotions):
-        metrics = extract_post_features(doc.text, doc, analyzer)
+    if goemotions_only:
+        post_metrics = ((author, {}) for _, author in posts)
+    else:
+        import spacy
+        from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+        from time_invariant_features import extract_post_features
+
+        analyzer = SentimentIntensityAnalyzer()
+        nlp = spacy.load("en_core_web_sm", disable=["ner"])
+        post_metrics = (
+            (author, extract_post_features(doc.text, doc, analyzer))
+            for doc, author in nlp.pipe(posts, as_tuples=True, batch_size=256)
+        )
+    for (author, metrics), scores in zip(post_metrics, emotions):
         metrics.update({f"goemo_{index}": float(score) for index, score in enumerate(scores)})
         authors[author]["metrics"].append(metrics)
 
@@ -150,6 +158,7 @@ def visualize_classification(rows, output_path):
     if labels.count(True) < 5 or labels.count(False) < 5:
         raise ValueError("Classification requires at least 5 authors in each flair group.")
     feature_names = [name for name in rows[0] if name.endswith(("_mean", "_std"))]
+    goemotions_only = all(name.startswith("goemo_") for name in feature_names)
     features = [[row[name] for name in feature_names] for row in rows]
     # Split by author and fit the scaler only on training rows to avoid leakage.
     x_train, x_test, y_train, y_test = train_test_split(
@@ -193,7 +202,8 @@ def visualize_classification(rows, output_path):
         xticks=[0, 1], xticklabels=["18+", "Under 18"],
         yticks=[0, 1], yticklabels=["18+", "Under 18"],
     )
-    figure.suptitle("Time-invariant + GoEmotions classifier: self-reported flair, not verified age")
+    feature_set = "GoEmotions" if goemotions_only else "Time-invariant + GoEmotions"
+    figure.suptitle(f"{feature_set} classifier: self-reported flair, not verified age")
     with output_path.open("wb") as output:
         figure.savefig(output, format="png", dpi=150)
     print(f"Training: 18+ = {y_train.count(False)}, under 18 = {y_train.count(True)}; "
@@ -208,17 +218,24 @@ def visualize_classification(rows, output_path):
     # Magnitude ranks standardized coefficients; their signs indicate direction.
     coefficients = model.named_steps["logisticregression"].coef_[0]
     top_features = sorted(zip(feature_names, coefficients), key=lambda item: abs(item[1]), reverse=True)[:80]
-    print("Top 80 time-invariant features (standardized coefficients; positive favors under 18):")
+    feature_label = "GoEmotions" if goemotions_only else "time-invariant"
+    print(f"Top {len(top_features)} {feature_label} features "
+          "(standardized coefficients; positive favors under 18):")
     for name, coefficient in top_features:
         print(f"{name}: {coefficient:+.6f}")
     print(f"Saved visualization to {output_path.resolve()}.")
 
 
-def main():
+def main(goemotions_only=False):
     """Parse paths and options, then write features and optionally classify."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    description = (
+        "Extract only GoEmotions author features and optionally train a flair classifier."
+        if goemotions_only else __doc__
+    )
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("input", nargs="?", type=Path, default=Path(__file__).with_name("r_teens_dump_cleaned_filtered.json"))
-    parser.add_argument("output", nargs="?", type=Path, default=Path("r_teens_goemotions_features.csv"))
+    default_output = "r_teens_goemotions_only_features.csv" if goemotions_only else "r_teens_goemotions_features.csv"
+    parser.add_argument("output", nargs="?", type=Path, default=Path(default_output))
     parser.add_argument("--limit", type=int, help="Process only the first N comments")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto",
                         help="GoEmotions inference device (default: auto)")
@@ -241,7 +258,10 @@ def main():
                     first.exists() and second.exists() and first.samefile(second)
                 ):
                     raise ValueError("Input, CSV, and visualization paths must be different files.")
-        rows = extract_features(args.input, args.limit, args.device, args.batch_size)
+        if goemotions_only:
+            rows = extract_features(args.input, args.limit, args.device, args.batch_size, goemotions_only=True)
+        else:
+            rows = extract_features(args.input, args.limit, args.device, args.batch_size)
         with args.output.open("w", encoding="utf-8", newline="") as output:
             writer = csv.DictWriter(output, fieldnames=rows[0].keys())
             writer.writeheader()

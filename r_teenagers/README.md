@@ -21,6 +21,16 @@ silently use the CPU, run:
 python -m r_teenagers.r_teens_goemotions_features --device cuda
 ```
 
+For the same classifier using **only** GoEmotions features, run:
+
+```text
+python -m r_teenagers.r_teens_goemotions_only --device cuda
+```
+
+The emotion-only version does not run spaCy or VADER and writes separate
+`r_teens_goemotions_only_features.csv` and `.png` outputs. Compare runs using
+the same input and limit; both use the same author split and classifier.
+
 The default input is the cleaned JSON Lines dataset in this directory. The
 default CSV and PNG are written in the current directory and overwritten if
 they exist. The transformer model downloads on first use; inference runs
