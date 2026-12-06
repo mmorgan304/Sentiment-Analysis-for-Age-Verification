@@ -123,6 +123,7 @@ def main():
                                help="Only extract features; do not train, plot, or export rankings")
     args = parser.parse_args()
     try:
+        # Keep classifier plots and rankings separate while sharing the feature CSV.
         model_suffix = "_naive_bayes" if args.classifier == "naive-bayes" else ""
         plot_path = None if args.no_visualize else (
             args.visualize or args.output.with_name(f"{args.output.stem}{model_suffix}.png")

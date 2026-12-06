@@ -11,6 +11,7 @@ def visualize_classification(rows, output_path, ranking_path=None):
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
 
+    # Equal priors avoid using the observed flair imbalance as the model's prior.
     model = make_pipeline(StandardScaler(), GaussianNB(priors=[0.5, 0.5]))
     _visualize_classification(
         rows, output_path, ranking_path, model, _write_permutation_ranking,
@@ -20,10 +21,14 @@ def visualize_classification(rows, output_path, ranking_path=None):
 
 
 def _write_permutation_ranking(model, x_test, y_test, feature_names, feature_set, ranking_path):
-    """Rank features by the holdout balanced-accuracy loss when shuffled."""
+    """Rank features by the holdout balanced-accuracy loss when shuffled.
+
+    These exploratory results do not identify which class a feature favors.
+    """
     import numpy as np
     from sklearn.inspection import permutation_importance
 
+    # Repeated shuffles estimate each feature's impact on held-out predictions.
     importance = permutation_importance(
         model, np.asarray(x_test), y_test, scoring="balanced_accuracy",
         n_repeats=5, random_state=42,

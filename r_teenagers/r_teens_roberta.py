@@ -21,7 +21,10 @@ MODEL_NAME = "FacebookAI/roberta-base"
 
 
 def load_authors(input_path, limit=None):
-    """Group sampled comments by author, preserving input order and flair."""
+    """Group cleaned comments by author, preserving input order and flair.
+
+    The optional limit counts comments, not authors.
+    """
     if limit is not None and limit < 1:
         raise ValueError("The comment limit must be positive.")
     authors = {}
@@ -45,6 +48,7 @@ def load_authors(input_path, limit=None):
                     f"Line {line_number} must have a nonempty string author, "
                     "string content, and boolean flaired_18_or_older."
                 )
+            # Do not train on an author whose sampled comments disagree on flair.
             author = record["author"]
             adult = record["flaired_18_or_older"]
             if author not in authors:
@@ -71,6 +75,7 @@ def split_authors(authors):
     labels = [not author["adult"] for author in authors]
     if labels.count(True) < 5 or labels.count(False) < 5:
         raise ValueError("Classification requires at least 5 authors in each flair group.")
+    # Split authors, not comments, so an author's text cannot appear in both sets.
     train, test = train_test_split(
         authors, test_size=0.2, random_state=42, stratify=labels
     )
@@ -78,19 +83,23 @@ def split_authors(authors):
 
 
 def training_examples(authors):
-    """Assign sampling weights that balance flair groups and authors within each group."""
+    """Assign sampling weights that balance flair groups and authors within each group.
+
+    Return one text, under-18 label, and sampling weight tuple per comment.
+    """
     class_counts = [sum((not author["adult"]) == label for author in authors) for label in (0, 1)]
     total_posts = sum(len(author["posts"]) for author in authors)
     examples = []
     for author in authors:
         label = int(not author["adult"])
+        # All comments by an author sum to the same weight within that class.
         weight = total_posts / (2 * class_counts[label] * len(author["posts"]))
         examples.extend((text, label, weight) for text in author["posts"])
     return examples
 
 
 def split_training_authors(authors):
-    """Reserve a stratified validation set from the original training authors."""
+    """Reserve validation authors without changing the original final holdout."""
     from sklearn.model_selection import train_test_split
 
     labels = [not author["adult"] for author in authors]
@@ -103,7 +112,7 @@ def split_training_authors(authors):
 
 
 def score_authors(model, tokenizer, authors, device, batch_size, max_length):
-    """Average comment-level under-18 scores for each author."""
+    """Average comment-level under-18 scores in the supplied author order."""
     import torch
     from torch.utils.data import DataLoader
 
@@ -117,6 +126,7 @@ def score_authors(model, tokenizer, authors, device, batch_size, max_length):
             inputs = tokenizer(
                 list(texts), padding=True, truncation=True, max_length=max_length, return_tensors="pt"
             ).to(device)
+            # The second logit corresponds to the under-18 label.
             scores = model(**inputs).logits.softmax(dim=1)[:, 1].cpu().tolist()
             for index, score in zip(author_indices.tolist(), scores):
                 sums[index] += score
@@ -126,7 +136,11 @@ def score_authors(model, tokenizer, authors, device, batch_size, max_length):
 
 def train_and_score(train_authors, validation_authors, test_authors, device="auto", epochs=3, batch_size=8,
                     max_length=256):
-    """Fine-tune on sampled comments and evaluate the best validation epoch."""
+    """Fine-tune on sampled comments and evaluate the best validation epoch.
+
+    Select by validation balanced accuracy, breaking ties with validation ROC-AUC.
+    Return one final-holdout score per test author.
+    """
     import torch
     from torch.nn import functional as F
     from torch.utils.data import DataLoader, WeightedRandomSampler
@@ -150,6 +164,7 @@ def train_and_score(train_authors, validation_authors, test_authors, device="aut
     model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME, num_labels=2).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5)
     train_examples = training_examples(train_authors)
+    # Sample with replacement using the author- and flair-balanced weights.
     sampler = WeightedRandomSampler(
         [weight for _, _, weight in train_examples], num_samples=len(train_examples), replacement=True,
         generator=torch.Generator().manual_seed(42),
@@ -184,9 +199,11 @@ def train_and_score(train_authors, validation_authors, test_authors, device="aut
         if best_key is None or key > best_key:
             best_key = key
             best_epoch = epoch + 1
+            # Keep the best parameters on CPU rather than holding a second GPU copy.
             best_state = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
     if best_state is None:
         raise RuntimeError("Training did not select a validation epoch.")
+    # Only the selected epoch is evaluated against the final holdout.
     model.load_state_dict(best_state)
     print(f"Selected epoch {best_epoch} using author-level validation.")
     return score_authors(model, tokenizer, test_authors, device, batch_size, max_length)
@@ -207,6 +224,7 @@ def main():
     args = parser.parse_args()
     try:
         plot_path = args.visualize or args.output.with_suffix(".png")
+        # Resolve aliases and hard links before opening any output for writing.
         paths = [args.input, args.output, plot_path]
         for index, first in enumerate(paths):
             for second in paths[index + 1:]:

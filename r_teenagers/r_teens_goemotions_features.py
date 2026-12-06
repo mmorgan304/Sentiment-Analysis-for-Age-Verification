@@ -111,6 +111,7 @@ def extract_features(input_path, limit=None, device="auto", batch_size=16, goemo
             f"GoEmotions returned shape {emotions.shape}; expected ({len(posts)}, {len(GOEMOTIONS_LABELS)})."
         )
 
+    # The emotion-only mode avoids loading spaCy and VADER altogether.
     if goemotions_only:
         post_metrics = ((author, {}) for _, author in posts)
     else:
@@ -124,6 +125,7 @@ def extract_features(input_path, limit=None, device="auto", batch_size=16, goemo
             (author, extract_post_features(doc.text, doc, analyzer))
             for doc, author in nlp.pipe(posts, as_tuples=True, batch_size=256)
         )
+    # Both streams follow the posts ordering, including spaCy's batched output.
     for (author, metrics), scores in zip(post_metrics, emotions):
         metrics.update({f"goemo_{label}": float(score) for label, score in zip(GOEMOTIONS_LABELS, scores)})
         authors[author]["metrics"].append(metrics)
@@ -168,6 +170,7 @@ def main(goemotions_only=False):
                                help="Only extract features; do not train, plot, or export rankings")
     args = parser.parse_args()
     try:
+        # Keep classifier plots and rankings separate while sharing the feature CSV.
         model_suffix = "_naive_bayes" if args.classifier == "naive-bayes" else ""
         plot_path = None if args.no_visualize else (
             args.visualize or args.output.with_name(f"{args.output.stem}{model_suffix}.png")

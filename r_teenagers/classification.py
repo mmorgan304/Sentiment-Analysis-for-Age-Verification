@@ -4,7 +4,7 @@ import csv
 
 
 def visualize_classification(rows, output_path, ranking_path=None):
-    """Fit a flair classifier, report held-out metrics, and save its plots and rankings."""
+    """Evaluate balanced logistic regression on author features and save its outputs."""
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
@@ -20,12 +20,14 @@ def visualize_classification(rows, output_path, ranking_path=None):
 
 def _visualize_classification(rows, output_path, ranking_path, model, write_ranking,
                               training_description, score_label, model_name=None):
-    """Evaluate a supplied classifier on the common author holdout and save outputs."""
+    """Fit a supplied model on training authors and rank its features after evaluation."""
     from sklearn.model_selection import train_test_split
 
+    # Under-18 flair is the positive class throughout the plots and metrics.
     labels = [not row["flaired_18_or_older"] for row in rows]
     if labels.count(True) < 5 or labels.count(False) < 5:
         raise ValueError("Classification requires at least 5 authors in each flair group.")
+    # Exclude author identifiers, flair labels, and post counts from model inputs.
     feature_names = [name for name in rows[0] if name.endswith(("_mean", "_std"))]
     features = [[row[name] for name in feature_names] for row in rows]
     # Fit the scaler only on training authors to avoid holdout leakage.
@@ -55,7 +57,10 @@ def _visualize_classification(rows, output_path, ranking_path, model, write_rank
 
 def report_classification(y_train, y_test, predicted, probabilities, output_path, feature_set,
                           training_description, score_label, model_name=None):
-    """Report author-level holdout metrics and save the score and confusion plots."""
+    """Report author-level holdout metrics and save the score and confusion plots.
+
+    Labels and scores use under-18 flair as the positive class.
+    """
     from matplotlib.figure import Figure
     from sklearn.metrics import (
         average_precision_score,
@@ -72,6 +77,7 @@ def report_classification(y_train, y_test, predicted, probabilities, output_path
 
     figure = Figure(figsize=(12, 5), constrained_layout=True)
     distribution, confusion = figure.subplots(1, 2)
+    # Normalize each group's histogram separately despite unequal group sizes.
     for label, name, color in (
         (False, "Flair 18+", "#d07621"),
         (True, "Flair under 18", "#326db0"),
