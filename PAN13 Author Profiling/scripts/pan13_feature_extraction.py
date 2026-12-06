@@ -14,6 +14,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import roc_auc_score, average_precision_score, balanced_accuracy_score, classification_report, confusion_matrix, precision_recall_curve
 import lightgbm as lgb
+from goemotions import score_transformer_emotions
 from time_invariant_features import (
     FIRST_SG, FIRST_PL, SECOND_P, THIRD_SG, THIRD_PL, ABSOLUTIST,
     HEDGES, INTENSIFIERS, NEGATION, ACRONYMS, SWEARS, extract_post_features,
@@ -179,29 +180,6 @@ def load_authors(folder_path: str, max_per_class=None, min_posts=3, truth_path=N
     if not authors:
         raise ValueError(f"No authors with enough nonempty conversations found in {folder_path}")
     return authors
-
-# ==========================================
-# 4. OPTIONAL GPU TRANSFORMER EMOTION SCORER
-# ==========================================
-def score_transformer_emotions(all_posts: list[str], batch_size: int = 128, device: str = "cuda") -> np.ndarray:
-    """Return a (posts, 28) matrix of independent GoEmotions sigmoid scores."""
-    import torch
-    from transformers import AutoTokenizer, AutoModelForSequenceClassification
-
-    model_name = "SamLowe/roberta-base-go_emotions"
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSequenceClassification.from_pretrained(model_name).to(device).eval()
-
-    probs_list = []
-    # Inference needs no gradients; truncation matches the PAN13 feature setup.
-    with torch.no_grad():
-        for i in tqdm(range(0, len(all_posts), batch_size), desc=f"GoEmotions ({device})"):
-            batch = all_posts[i : i + batch_size]
-            enc = tokenizer(batch, padding=True, truncation=True, max_length=256, return_tensors="pt").to(device)
-            logits = model(**enc).logits
-            probs = torch.sigmoid(logits).cpu().numpy()
-            probs_list.append(probs)
-    return np.vstack(probs_list)
 
 # ==========================================
 # 5. TIME-INVARIANT FEATURE EXTRACTION

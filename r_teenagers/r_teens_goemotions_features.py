@@ -14,6 +14,7 @@ goemo_0 through goemo_27 indices as PAN13. Per-author means and population
 standard deviations are included alongside the original features. PyTorch
 and transformers are required; the model is downloaded on first use.
 CUDA is used when available; CPU inference can be slow.
+From the repository root, run: python -m r_teenagers.r_teens_goemotions_features
 The top features are ranked by absolute standardized logistic-regression
 coefficient, not PAN13's LightGBM split importance.
 """
@@ -28,9 +29,8 @@ from pathlib import Path
 import spacy
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
-from pan13_feature_extraction import score_transformer_emotions
+from goemotions import score_transformer_emotions
 from time_invariant_features import extract_post_features
-
 
 def extract_features(input_path, limit=None, device="auto", batch_size=16):
     """Summarize post features and GoEmotions scores for each sampled author.
@@ -217,7 +217,7 @@ def visualize_classification(rows, output_path):
 def main():
     """Parse paths and options, then write features and optionally classify."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", nargs="?", type=Path, default=Path("r_teens_dump_cleaned_filtered.json"))
+    parser.add_argument("input", nargs="?", type=Path, default=Path(__file__).with_name("r_teens_dump_cleaned_filtered.json"))
     parser.add_argument("output", nargs="?", type=Path, default=Path("r_teens_goemotions_features.csv"))
     parser.add_argument("--limit", type=int, help="Process only the first N comments")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto",
